@@ -72,6 +72,35 @@ struct Ctx<'a> {
     fuel: bool,
     /// Number of f64 slots addressable via load/store (0 = memory not granted).
     mem_slots: u32,
+    /// Index of the exported `violated` i32 global (only when the seed has contracts).
+    violated: Option<u32>,
+}
+
+/// Names a misspelt `name` was probably meant to be (edit distance ≤ 2).
+fn nearest<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    fn dist(a: &str, b: &str) -> usize {
+        let b: Vec<char> = b.chars().collect();
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.chars().enumerate() {
+            let mut prev = row[0];
+            row[0] = i + 1;
+            for (j, cb) in b.iter().enumerate() {
+                let cur = row[j + 1];
+                row[j + 1] = (prev + usize::from(ca != *cb)).min(row[j] + 1).min(cur + 1);
+                prev = cur;
+            }
+        }
+        row[b.len()]
+    }
+    candidates
+        .map(|c| (dist(name, c), c))
+        .filter(|(d, _)| *d <= 2)
+        .min()
+        .map(|(_, c)| c)
+}
+
+fn did_you_mean(guess: Option<&str>) -> String {
+    guess.map_or_else(String::new, |g| format!(" — did you mean '{g}'?"))
 }
 
 /// Built-in math functions (native WASM instructions — they cost no import-table slot and work under any ABI).
@@ -107,6 +136,19 @@ pub fn compile_with_opts(
     }
     let n_params = params.len();
     collect_lets(&prog.stmts, &mut locals)?;
+    // `ensure` clauses see the return value as `result`.
+    let result_local = if prog.ensures.is_empty() {
+        None
+    } else {
+        if locals.contains_key("result") {
+            return Err("'result' is reserved when the program has `ensure` clauses (it names the return value) — rename your variable".into());
+        }
+        let idx = locals.len() as u32;
+        locals.insert("result".to_string(), idx);
+        Some(idx)
+    };
+    let has_contracts = !prog.contracts.is_empty();
+    let violated_idx = u32::from(opts.fuel.is_some());
     let n_extra_locals = (locals.len() - n_params) as u32;
 
     let mut module = Module::new();
@@ -154,13 +196,17 @@ pub fn compile_with_opts(
         module.section(&mem);
     }
 
-    // Fuel counter: one mutable i32 global, reset in the prologue each call.
-    if opts.fuel.is_some() {
+    // Fuel counter (global 0) and contract gauge (`violated`, after fuel):
+    // mutable i32 globals, reset in the prologue each call.
+    let n_globals = u32::from(opts.fuel.is_some()) + u32::from(has_contracts);
+    if n_globals > 0 {
         let mut globals = GlobalSection::new();
-        globals.global(
-            GlobalType { val_type: ValType::I32, mutable: true, shared: false },
-            &wasm_encoder::ConstExpr::i32_const(0),
-        );
+        for _ in 0..n_globals {
+            globals.global(
+                GlobalType { val_type: ValType::I32, mutable: true, shared: false },
+                &wasm_encoder::ConstExpr::i32_const(0),
+            );
+        }
         module.section(&globals);
     }
 
@@ -173,6 +219,11 @@ pub fn compile_with_opts(
     if opts.fuel.is_some() {
         exports.export("fuel", ExportKind::Global, 0);
     }
+    if has_contracts {
+        // Which contract tripped (0 = none): the host reads it after a trap
+        // and maps it back with `Program::explain_violation`.
+        exports.export("violated", ExportKind::Global, violated_idx);
+    }
     module.section(&exports);
 
     let scratch0 = locals.len() as u32;
@@ -183,6 +234,7 @@ pub fn compile_with_opts(
         scratch_i32: scratch0 + 2,
         fuel: opts.fuel.is_some(),
         mem_slots: opts.memory_pages.map_or(0, |p| p * 8192), // 64KiB page / 8 bytes per f64
+        violated: has_contracts.then_some(violated_idx),
     };
     let mut local_decls: Vec<(u32, ValType)> = vec![(n_extra_locals + 2, ValType::F64)];
     if opts.memory_pages.is_some() {
@@ -194,10 +246,21 @@ pub fn compile_with_opts(
         f.instruction(&Instruction::I32Const(budget as i32));
         f.instruction(&Instruction::GlobalSet(0));
     }
+    if let Some(g) = ctx.violated {
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::GlobalSet(g));
+    }
     for s in &prog.stmts {
         emit_stmt(s, &ctx, &mut f)?;
     }
     emit_expr_f64(&prog.ret, &ctx, &mut f)?;
+    if let Some(r) = result_local {
+        f.instruction(&Instruction::LocalSet(r));
+        for (cond, id) in &prog.ensures {
+            emit_contract(cond, *id, &ctx, &mut f)?;
+        }
+        f.instruction(&Instruction::LocalGet(r));
+    }
     f.instruction(&Instruction::End);
 
     let mut code = CodeSection::new();
@@ -224,7 +287,7 @@ fn collect_lets(stmts: &[Stmt], locals: &mut HashMap<String, u32>) -> Result<(),
                 collect_lets(then_body, locals)?;
                 collect_lets(else_body, locals)?;
             }
-            Stmt::Assign(_, _) | Stmt::Call(_, _) => {}
+            Stmt::Assign(_, _) | Stmt::Call(_, _) | Stmt::Require(_, _) => {}
         }
     }
     Ok(())
@@ -232,7 +295,11 @@ fn collect_lets(stmts: &[Stmt], locals: &mut HashMap<String, u32>) -> Result<(),
 
 fn local_of(name: &str, ctx: &Ctx) -> Result<u32, String> {
     ctx.locals.get(name).copied().ok_or_else(|| {
-        format!("undefined variable '{name}' (only parameters and 'let'-declared names exist)")
+        let guess = nearest(name, ctx.locals.keys().map(String::as_str));
+        format!(
+            "undefined variable '{name}'{} (only parameters and 'let'-declared names exist)",
+            did_you_mean(guess)
+        )
     })
 }
 
@@ -243,8 +310,16 @@ fn import_of(name: &str, ctx: &Ctx) -> Result<(u32, HostFn), String> {
         .find(|(_, h)| h.name == name)
         .map(|(k, h)| (k as u32, *h))
         .ok_or_else(|| {
+            const BUILTINS: [&str; 5] = ["min", "max", "abs", "sqrt", "floor"];
+            let mem: &[&str] = if ctx.mem_slots > 0 { &["load", "store"] } else { &[] };
+            let guess = nearest(
+                name,
+                ctx.imports.iter().map(|h| h.name).chain(BUILTINS).chain(mem.iter().copied()),
+            );
             format!(
-                "unknown function '{name}' — granted capabilities: [{}]",
+                "unknown function '{name}'{} — builtins: [{}], granted capabilities: [{}]",
+                did_you_mean(guess),
+                BUILTINS.join(", "),
                 ctx.imports
                     .iter()
                     .map(|h| h.name)
@@ -333,8 +408,22 @@ fn emit_call(
     Ok(hf)
 }
 
+/// `if !cond { violated = id; unreachable }`
+fn emit_contract(cond: &Expr, id: u32, ctx: &Ctx, f: &mut Function) -> Result<(), String> {
+    let g = ctx.violated.ok_or("internal: contract without a `violated` global")?;
+    emit_cond_i32(cond, ctx, f)?;
+    f.instruction(&Instruction::I32Eqz);
+    f.instruction(&Instruction::If(BlockType::Empty));
+    f.instruction(&Instruction::I32Const(id as i32));
+    f.instruction(&Instruction::GlobalSet(g));
+    f.instruction(&Instruction::Unreachable);
+    f.instruction(&Instruction::End);
+    Ok(())
+}
+
 fn emit_stmt(s: &Stmt, ctx: &Ctx, f: &mut Function) -> Result<(), String> {
     match s {
+        Stmt::Require(cond, id) => emit_contract(cond, *id, ctx, f)?,
         Stmt::Let(name, e) | Stmt::Assign(name, e) => {
             let idx = local_of(name, ctx)?;
             emit_expr_f64(e, ctx, f)?;
@@ -619,6 +708,54 @@ mod tests {
         assert!(e.contains("memory capability"), "{e}");
         let e2 = super::compile(&parse("store(0.0, 1.0);\n0.0").unwrap()).unwrap_err();
         assert!(e2.contains("memory capability"), "{e2}");
+    }
+
+    fn export_names(bytes: &[u8]) -> Vec<String> {
+        let mut names = Vec::new();
+        for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+            if let wasmparser::Payload::ExportSection(reader) = payload.unwrap() {
+                for e in reader {
+                    names.push(e.unwrap().name.to_string());
+                }
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn contracts_compile_and_export_the_gauge() {
+        let src = "require n >= 0.0;\nlet x = n * 2.0;\nensure result >= n;\nx";
+        let bytes = super::compile(&parse(src).unwrap()).unwrap();
+        wasmparser::validate(&bytes).expect("contract module must validate");
+        assert!(export_names(&bytes).contains(&"violated".to_string()));
+        // with fuel too: two globals, both exported, still valid
+        let both = super::compile_with_opts(&parse(src).unwrap(), &["n"], &[], opts(Some(10), None)).unwrap();
+        wasmparser::validate(&both).expect("fuel + contracts must validate");
+        let names = export_names(&both);
+        assert!(names.contains(&"fuel".to_string()) && names.contains(&"violated".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn no_contracts_means_no_gauge() {
+        let bytes = super::compile(&parse(KERNEL).unwrap()).unwrap();
+        assert!(!export_names(&bytes).contains(&"violated".to_string()));
+    }
+
+    #[test]
+    fn result_is_reserved_only_when_ensuring() {
+        assert!(super::compile(&parse("let result = 1.0;\nresult").unwrap()).is_ok());
+        let e = super::compile(&parse("let result = 1.0;\nensure result > 0.0;\nresult").unwrap()).unwrap_err();
+        assert!(e.contains("reserved"), "{e}");
+    }
+
+    #[test]
+    fn misspellings_get_a_suggestion() {
+        let e = super::compile(&parse("let total = 0.0;\ntotl + 1.0").unwrap()).unwrap_err();
+        assert!(e.contains("did you mean 'total'?"), "{e}");
+        let e = super::compile_kernel(&parse("sinn(1.0)").unwrap()).unwrap_err();
+        assert!(e.contains("did you mean 'sin'?"), "{e}");
+        let e = super::compile(&parse("zzzzzz + 1.0").unwrap()).unwrap_err();
+        assert!(!e.contains("did you mean"), "{e}");
     }
 
     #[test]

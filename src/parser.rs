@@ -8,6 +8,9 @@
 //!            | ident "=" expr ";"
 //!            | "while" expr "{" stmt* "}"
 //!            | ident "(" args ")" ";"          (void host-fn call, e.g. out(x,y);)
+//!            | "require" expr ";"               (contract: must hold here, else trap)
+//!   top level only:
+//!            | "ensure" expr ";"                (contract on the return value, named `result`)
 //!   expr    := add (("<"|">"|"<="|">=") add)?
 //!   add     := mul (("+"|"-") mul)*
 //!   mul     := unary (("*"|"/") unary)*
@@ -15,6 +18,13 @@
 //!   primary := number | ident | ident "(" args ")" | "(" expr ")"
 //!
 //! All values are f64. Comparisons yield 1.0/0.0 in value position.
+//!
+//! Errors are written for the model that wrote the code, not only for a
+//! human: every parse error carries `line:col`, the offending source line, a
+//! caret, and a `hint:` naming the fix (idea borrowed from Vercel's Zero).
+//! Contracts (`require` / `ensure`, borrowed from Vera / NanoLang) turn "the
+//! cell computed garbage" into "contract #k at line L was violated" — the
+//! signal an evolve loop needs to repair a seed without a human reading it.
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tok {
@@ -24,6 +34,8 @@ pub enum Tok {
     While,
     If,
     Else,
+    Require,
+    Ensure,
     Plus,
     Minus,
     Star,
@@ -74,20 +86,85 @@ pub enum Stmt {
     Call(String, Vec<Expr>),
     /// `if cond { … } else { … }` (the `else` is optional and may chain into `else if`)
     If(Expr, Vec<Stmt>, Vec<Stmt>),
+    /// `require cond;` — contract #id (1-based index into `Program::contracts`).
+    Require(Expr, u32),
+}
+
+/// One `require` / `ensure` clause, as written — so a host that catches the
+/// trap can say *which* promise broke, in the seed's own words.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Contract {
+    pub kind: &'static str,
+    pub line: usize,
+    pub text: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct Program {
     pub stmts: Vec<Stmt>,
     pub ret: Expr,
+    /// `ensure cond;` clauses: checked against the return value, bound as `result`.
+    pub ensures: Vec<(Expr, u32)>,
+    /// Every contract in source order; contract id k is `contracts[k - 1]`.
+    pub contracts: Vec<Contract>,
 }
 
-fn lex(src: &str) -> Result<Vec<Tok>, String> {
+impl Program {
+    /// Readable explanation of a violated contract id (the value the WASM
+    /// module leaves in its exported `violated` global before trapping).
+    pub fn explain_violation(&self, id: u32) -> Option<String> {
+        let c = self.contracts.get((id as usize).checked_sub(1)?)?;
+        Some(format!("contract #{id} violated: {} {} (line {})", c.kind, c.text, c.line))
+    }
+}
+
+/// `line`, `col` (1-based) of byte offset `at`, plus the text of that line.
+fn locate(src: &str, at: usize) -> (usize, usize, &str) {
+    let at = at.min(src.len());
+    let line_start = src[..at].rfind('\n').map_or(0, |k| k + 1);
+    let line_end = src[at..].find('\n').map_or(src.len(), |k| at + k);
+    let line = src[..at].matches('\n').count() + 1;
+    let col = src[line_start..at].chars().count() + 1;
+    (line, col, &src[line_start..line_end])
+}
+
+/// A diagnostic aimed at the writer (often a model): position, the line, a
+/// caret under the spot, and one concrete fix.
+fn diag(src: &str, at: usize, msg: &str, hint: &str) -> String {
+    let (line, col, text) = locate(src, at);
+    let gutter = line.to_string();
+    let pad = " ".repeat(gutter.len());
+    let caret = " ".repeat(col - 1);
+    let mut out = format!("line {line}, col {col}: {msg}\n{gutter} | {text}\n{pad} | {caret}^");
+    if !hint.is_empty() {
+        out.push_str("\nhint: ");
+        out.push_str(hint);
+    }
+    out
+}
+
+/// The one fix to suggest when `what` was expected.
+fn hint_for(what: &str) -> &'static str {
+    match what {
+        "';'" => "every statement ends with ';' — only the final return expression has none",
+        "'='" => "assignments are `name = expr;` and declarations are `let name = expr;`",
+        "'{'" => "`while` / `if` bodies must be wrapped in braces: `while cond { … }`",
+        "'}'" => "close the block with '}'",
+        "')'" => "close the call or group with ')'; separate arguments with ','",
+        _ => "",
+    }
+}
+
+/// Tokens plus the byte offset each one starts at.
+fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
     let b = src.as_bytes();
     let mut toks = Vec::new();
+    let mut spans = Vec::new();
     let mut i = 0;
     while i < b.len() {
         let c = b[i] as char;
+        let at = i;
+        let before = toks.len();
         match c {
             ' ' | '\t' | '\r' | '\n' => i += 1,
             '+' => {
@@ -168,7 +245,9 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                     i += 1;
                 }
                 let s = &src[start..i];
-                let v: f64 = s.parse().map_err(|_| format!("bad number literal '{s}'"))?;
+                let v: f64 = s.parse().map_err(|_| {
+                    diag(src, start, &format!("bad number literal '{s}'"), "write numbers like 1.0, 0.5 or 42")
+                })?;
                 toks.push(Tok::Num(v));
             }
             'a'..='z' | 'A'..='Z' | '_' => {
@@ -182,22 +261,65 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                     "while" => Tok::While,
                     "if" => Tok::If,
                     "else" => Tok::Else,
+                    "require" => Tok::Require,
+                    "ensure" => Tok::Ensure,
                     _ => Tok::Ident(s.to_string()),
                 });
             }
-            _ => return Err(format!("unexpected character '{c}' at byte {i}")),
+            _ => {
+                let ch = src[i..].chars().next().unwrap_or(c);
+                let hint = match ch {
+                    '!' | '&' | '|' => "there are no boolean operators: nest `if`s, or multiply truth values (a < b) * (c < d)",
+                    '[' | ']' => "there are no arrays: use load(i) / store(i, v) when the memory capability is granted",
+                    '"' | '\'' => "there are no strings: every value is an f64 number",
+                    _ => "allowed: numbers, names, + - * / %, < > <= >=, = ; , ( ) { }",
+                };
+                return Err(diag(src, i, &format!("unexpected character '{ch}'"), hint));
+            }
+        }
+        if toks.len() > before {
+            spans.push(at);
         }
     }
     toks.push(Tok::Eof);
-    Ok(toks)
+    spans.push(src.len());
+    Ok((toks, spans))
 }
 
-struct Parser {
+struct Parser<'s> {
+    src: &'s str,
     toks: Vec<Tok>,
+    spans: Vec<usize>,
     pos: usize,
+    contracts: Vec<Contract>,
 }
 
-impl Parser {
+impl Parser<'_> {
+    /// Diagnostic pointing at the current token.
+    fn err(&self, msg: &str, hint: &str) -> String {
+        diag(self.src, self.spans[self.pos], msg, hint)
+    }
+    /// Record a contract whose keyword token sits at `kw_pos`; its text runs
+    /// up to (not including) the current token, which is the ';'.
+    fn record_contract(&mut self, kind: &'static str, kw_pos: usize) -> u32 {
+        let start = self.spans[kw_pos + 1];
+        let end = self.spans[self.pos];
+        let (line, _, _) = locate(self.src, self.spans[kw_pos]);
+        self.contracts.push(Contract { kind, line, text: self.src[start..end].trim().to_string() });
+        self.contracts.len() as u32
+    }
+    /// `kw cond ;` — returns (cond, contract id).
+    fn parse_contract(&mut self, kind: &'static str) -> Result<(Expr, u32), String> {
+        let kw = self.pos;
+        self.advance();
+        let cond = self.parse_expr()?;
+        if !matches!(self.peek(), Tok::Semi) {
+            return Err(self.err(&format!("expected ';', found {:?}", self.peek()), hint_for("';'")));
+        }
+        let id = self.record_contract(kind, kw);
+        self.advance();
+        Ok((cond, id))
+    }
     fn peek(&self) -> &Tok {
         &self.toks[self.pos]
     }
@@ -216,19 +338,26 @@ impl Parser {
             self.advance();
             Ok(())
         } else {
-            Err(format!("expected {what}, found {:?}", self.peek()))
+            Err(self.err(&format!("expected {what}, found {:?}", self.peek()), hint_for(what)))
         }
     }
 
     fn parse_program(&mut self) -> Result<Program, String> {
         let mut stmts = Vec::new();
+        let mut ensures = Vec::new();
         loop {
             match self.peek() {
-                Tok::Let | Tok::While | Tok::If => stmts.push(self.parse_stmt()?),
+                Tok::Let | Tok::While | Tok::If | Tok::Require => stmts.push(self.parse_stmt()?),
+                Tok::Ensure => ensures.push(self.parse_contract("ensure")?),
                 Tok::Ident(_) if matches!(self.peek2(), Tok::Eq) => {
                     stmts.push(self.parse_stmt()?)
                 }
-                Tok::Eof => return Err("expected a final expression (return value)".into()),
+                Tok::Eof => {
+                    return Err(self.err(
+                        "expected a final expression (the return value)",
+                        "end the program with a bare expression and no ';', e.g. `x`",
+                    ))
+                }
                 _ => {
                     // Could be a call statement (`out(x, y);`) or the final expression.
                     let e = self.parse_expr()?;
@@ -239,18 +368,24 @@ impl Parser {
                                 stmts.push(Stmt::Call(name, args));
                                 continue;
                             }
-                            _ => return Err(
-                                "only call expressions may be used as statements".into(),
-                            ),
+                            _ => return Err(self.err(
+                                "only call expressions may be used as statements",
+                                "to keep a value write `let name = …;`; if this is the return value, drop the ';' and make it the last line",
+                            )),
                         }
                     }
                     if !matches!(self.peek(), Tok::Eof) {
-                        return Err(format!(
-                            "unexpected token after final expression: {:?} (the final expression must be last and have no ';')",
-                            self.peek()
+                        return Err(self.err(
+                            &format!("unexpected token after final expression: {:?}", self.peek()),
+                            "the return expression must be the last thing in the program and have no ';'",
                         ));
                     }
-                    return Ok(Program { stmts, ret: e });
+                    return Ok(Program {
+                        stmts,
+                        ret: e,
+                        ensures,
+                        contracts: std::mem::take(&mut self.contracts),
+                    });
                 }
             }
         }
@@ -262,7 +397,13 @@ impl Parser {
                 self.advance();
                 let name = match self.advance() {
                     Tok::Ident(s) => s,
-                    t => return Err(format!("expected identifier after 'let', found {t:?}")),
+                    t => {
+                        self.pos -= 1;
+                        return Err(self.err(
+                            &format!("expected a name after 'let', found {t:?}"),
+                            "names start with a letter or '_', e.g. `let total = 0.0;`",
+                        ));
+                    }
                 };
                 self.expect(&Tok::Eq, "'='")?;
                 let e = self.parse_expr()?;
@@ -291,6 +432,14 @@ impl Parser {
                 };
                 Ok(Stmt::If(cond, then_body, else_body))
             }
+            Tok::Require => {
+                let (cond, id) = self.parse_contract("require")?;
+                Ok(Stmt::Require(cond, id))
+            }
+            Tok::Ensure => Err(self.err(
+                "'ensure' is only allowed at the top level",
+                "move it out of the block: `ensure` checks the program's return value (`result`) once, at the end",
+            )),
             Tok::Ident(name) => {
                 if matches!(self.peek2(), Tok::LParen) {
                     // call statement inside a block, e.g. `out(x, y);`
@@ -300,7 +449,10 @@ impl Parser {
                             self.expect(&Tok::Semi, "';'")?;
                             Ok(Stmt::Call(name, args))
                         }
-                        _ => Err("only call expressions may be used as statements".into()),
+                        _ => Err(self.err(
+                            "only call expressions may be used as statements",
+                            "to keep a value write `let name = …;`",
+                        )),
                     };
                 }
                 self.advance();
@@ -309,7 +461,10 @@ impl Parser {
                 self.expect(&Tok::Semi, "';'")?;
                 Ok(Stmt::Assign(name, e))
             }
-            t => Err(format!("expected statement, found {t:?}")),
+            t => Err(self.err(
+                &format!("expected a statement, found {t:?}"),
+                "statements are: let / assignment / while / if / require / a call like out(x, y);",
+            )),
         }
     }
 
@@ -318,7 +473,7 @@ impl Parser {
         let mut body = Vec::new();
         while !matches!(self.peek(), Tok::RBrace) {
             if matches!(self.peek(), Tok::Eof) {
-                return Err("unterminated block: missing '}'".into());
+                return Err(self.err("unterminated block: missing '}'", hint_for("'}'")));
             }
             body.push(self.parse_stmt()?);
         }
@@ -383,6 +538,7 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> Result<Expr, String> {
+        let here = self.pos;
         match self.advance() {
             Tok::Num(v) => Ok(Expr::Num(v)),
             Tok::Ident(s) => {
@@ -409,18 +565,23 @@ impl Parser {
                 self.expect(&Tok::RParen, "')'")?;
                 Ok(e)
             }
-            t => Err(format!("expected number, variable or '(', found {t:?}")),
+            t => {
+                self.pos = here;
+                Err(self.err(
+                    &format!("expected a number, a name or '(', found {t:?}"),
+                    "an expression is missing here — e.g. `let x = 0.0;` not `let x = ;`",
+                ))
+            }
         }
     }
 }
 
 pub fn parse(src: &str) -> Result<Program, String> {
-    let toks = lex(src)?;
-    Parser { toks, pos: 0 }.parse_program()
+    let (toks, spans) = lex(src)?;
+    Parser { src, toks, spans, pos: 0, contracts: Vec::new() }.parse_program()
 }
 
-/// Transpile the AST to a JS function body (`new Function('n', body)`).
-/// Comparisons rely on JS bool→number coercion, matching the DSL's 1.0/0.0.
+const NO_CONTRACTS_IN_SHADER: &str = "require/ensure cannot run in the shader lane: a pixel cannot trap — remove the contracts for this lane (they are checked in the WASM and JS lanes)";
 
 /// DSL → GLSL ES 3.00 fragment-shader body (the L4 lane). Same AST as to_js;
 /// user identifiers are prefixed `v_` so they can never collide with GLSL
@@ -545,9 +706,13 @@ pub fn to_glsl(prog: &Program) -> Result<String, String> {
                     }
                     other => return Err(format!("'{other}' does not exist in the shader fence")),
                 },
+                Stmt::Require(..) => return Err(NO_CONTRACTS_IN_SHADER.into()),
             }
         }
         Ok(())
+    }
+    if !prog.ensures.is_empty() {
+        return Err(NO_CONTRACTS_IN_SHADER.into());
     }
     let mut body = String::new();
     stmts(&prog.stmts, &mut body)?;
@@ -560,6 +725,9 @@ pub fn to_glsl(prog: &Program) -> Result<String, String> {
     Ok(body)
 }
 
+/// Transpile the AST to a JS function body (`new Function('n', body)`).
+/// Comparisons rely on JS bool→number coercion, matching the DSL's 1.0/0.0.
+/// Contracts become `throw new Error("contract #k violated: …")`.
 pub fn to_js(prog: &Program) -> String {
     fn expr_js(e: &Expr, out: &mut String) {
         match e {
@@ -602,7 +770,15 @@ pub fn to_js(prog: &Program) -> String {
             }
         }
     }
-    fn stmt_js(s: &Stmt, out: &mut String) {
+    fn contract_js(cond: &Expr, id: u32, prog: &Program, out: &mut String) {
+        out.push_str("if(!(");
+        expr_js(cond, out);
+        out.push_str(")){throw new Error(");
+        let msg = prog.explain_violation(id).unwrap_or_default();
+        out.push_str(&format!("{msg:?}"));
+        out.push_str(");}\n");
+    }
+    fn stmt_js(s: &Stmt, prog: &Program, out: &mut String) {
         match s {
             Stmt::Let(name, e) => {
                 out.push_str("let ");
@@ -622,7 +798,7 @@ pub fn to_js(prog: &Program) -> String {
                 expr_js(cond, out);
                 out.push_str("){\n");
                 for s in body {
-                    stmt_js(s, out);
+                    stmt_js(s, prog, out);
                 }
                 out.push_str("}\n");
             }
@@ -635,27 +811,38 @@ pub fn to_js(prog: &Program) -> String {
                 expr_js(cond, out);
                 out.push_str("){\n");
                 for s in then_body {
-                    stmt_js(s, out);
+                    stmt_js(s, prog, out);
                 }
                 out.push('}');
                 if !else_body.is_empty() {
                     out.push_str("else{\n");
                     for s in else_body {
-                        stmt_js(s, out);
+                        stmt_js(s, prog, out);
                     }
                     out.push('}');
                 }
                 out.push('\n');
             }
+            Stmt::Require(cond, id) => contract_js(cond, *id, prog, out),
         }
     }
     let mut out = String::new();
     for s in &prog.stmts {
-        stmt_js(s, &mut out);
+        stmt_js(s, prog, &mut out);
     }
-    out.push_str("return ");
-    expr_js(&prog.ret, &mut out);
-    out.push(';');
+    if prog.ensures.is_empty() {
+        out.push_str("return ");
+        expr_js(&prog.ret, &mut out);
+        out.push(';');
+    } else {
+        out.push_str("let result=");
+        expr_js(&prog.ret, &mut out);
+        out.push_str(";\n");
+        for (cond, id) in &prog.ensures {
+            contract_js(cond, *id, prog, &mut out);
+        }
+        out.push_str("return result;");
+    }
     out
 }
 
@@ -741,5 +928,55 @@ mod tests {
         assert!(parse("let x = ;").is_err());
         assert!(parse("").is_err());
         assert!(parse("let x = 1.0; x = 2.0;").is_err()); // no final expression
+    }
+
+    #[test]
+    fn errors_point_at_the_spot_with_a_fix() {
+        let e = parse("let a = 1.0;\nlet b = 2.0\nb").unwrap_err();
+        assert!(e.starts_with("line 3, col 1: expected ';'"), "{e}");
+        assert!(e.contains("3 | b\n  | ^"), "{e}");
+        assert!(e.contains("hint: every statement ends with ';'"), "{e}");
+
+        let e = parse("let x = ;\nx").unwrap_err();
+        assert!(e.starts_with("line 1, col 9:"), "{e}");
+        assert!(e.contains("hint: an expression is missing"), "{e}");
+
+        let e = parse("let x = 1.0;\nif x > 0.0 && x < 2.0 { x = 0.0; }\nx").unwrap_err();
+        assert!(e.starts_with("line 2, col 12: unexpected character '&'"), "{e}");
+        assert!(e.contains("no boolean operators"), "{e}");
+    }
+
+    #[test]
+    fn contracts_parse_and_explain_themselves() {
+        let p = parse("require n >= 0.0;\nlet x = n * 2.0;\nensure result >= n;\nx").unwrap();
+        assert!(matches!(p.stmts[0], Stmt::Require(_, 1)));
+        assert_eq!(p.ensures.len(), 1);
+        assert_eq!(p.ensures[0].1, 2);
+        assert_eq!(
+            p.explain_violation(2).unwrap(),
+            "contract #2 violated: ensure result >= n (line 3)"
+        );
+        assert_eq!(p.explain_violation(0), None);
+        assert_eq!(p.explain_violation(3), None);
+    }
+
+    #[test]
+    fn ensure_inside_a_block_is_rejected_with_a_hint() {
+        let e = parse("if n > 0.0 { ensure n > 0.0; }\nn").unwrap_err();
+        assert!(e.contains("only allowed at the top level"), "{e}");
+    }
+
+    #[test]
+    fn contracts_transpile_to_js_throws() {
+        let js = to_js(&parse("require n > 0.0;\nensure result < 10.0;\nn + 1.0").unwrap());
+        assert!(js.contains("if(!((n>0.0))){throw new Error(\"contract #1 violated: require n > 0.0 (line 1)\");}"), "{js}");
+        assert!(js.contains("let result=(n+1.0);"), "{js}");
+        assert!(js.trim_end().ends_with("return result;"), "{js}");
+    }
+
+    #[test]
+    fn contracts_are_refused_by_the_shader_lane_not_dropped() {
+        assert!(to_glsl(&parse("require n > 0.0;\nn").unwrap()).unwrap_err().contains("cannot trap"));
+        assert!(to_glsl(&parse("ensure result > 0.0;\n1.0").unwrap()).unwrap_err().contains("cannot trap"));
     }
 }
