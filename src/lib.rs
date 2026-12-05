@@ -15,7 +15,7 @@
 //!
 //! Exposed to JS (canvas page, canvas.html):
 //! - `compile_kernel_wasm(src)`: DSL → .wasm cell, `run(t,i,hx,hy)->hue`,
-//!    capabilities (imports): env.sin, env.cos, env.out(x,y)
+//!   capabilities (imports): env.sin, env.cos, env.out(x,y)
 
 pub mod audit;
 pub mod codegen;
@@ -530,6 +530,17 @@ pub fn compile_to_wasm_fueled(src: &str, budget: u32) -> Result<Vec<u8>, JsError
 pub fn transpile_to_js(src: &str) -> Result<String, JsError> {
     let prog = parser::parse(src).map_err(|e| JsError::new(&e))?;
     Ok(parser::to_js(&prog))
+}
+
+/// After a cell traps, read its exported `violated` global and pass it here:
+/// returns which `require` / `ensure` broke, in the seed's own words — the
+/// message to hand back to the model that wrote it. Empty when `id` is 0
+/// (the trap was not a contract: fuel, memory bounds, …).
+#[cfg(feature = "js-api")]
+#[wasm_bindgen]
+pub fn explain_violation(src: &str, id: u32) -> Result<String, JsError> {
+    let prog = parser::parse(src).map_err(|e| JsError::new(&e))?;
+    Ok(prog.explain_violation(id).unwrap_or_default())
 }
 
 /// L4 — the seed IS a GPU fragment shader: DSL → GLSL ES 3.00 body. The shader
