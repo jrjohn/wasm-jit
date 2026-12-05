@@ -536,8 +536,16 @@ async function gen() {
   const intent = $('intent').value.trim();
   if (!intent) { status('說一句話吧', 'err'); return; }
   $('go').disabled = true;
-  status('🌱 生成中…(Claude 生 cell → 編譯即圍籬 → 自我修復,約 15–40s)');
   const t0 = performance.now();
+  // 一個會動的數字:超過估計時間也看得出「還在跑」,而不是畫面凍住。
+  // 估計值取實測(新 App ≈ 30–50s、在既有 App 上加功能 ≈ 50–70s;每次呼叫 75s 逾時,自我修復會再呼叫一輪)。
+  const tick = () => status(`🌱 生成中… 已等 ${Math.round((performance.now() - t0) / 1000)}s(Claude 生 cell → 編譯即圍籬 → 自我修復;通常 30–70s;沒過圍籬會自動修一輪,可能到 2–3 分鐘)`);
+  tick();
+  const timer = setInterval(tick, 1000);
+  try { await genInner(intent, t0); } finally { clearInterval(timer); $('go').disabled = false; }
+}
+
+async function genInner(intent, t0) {
   let data;
   try {
     const r = await fetch('/api/gen', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({
