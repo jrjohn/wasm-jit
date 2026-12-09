@@ -1,0 +1,32 @@
+[package]
+name = "seed-native"
+version = "0.1.0"
+edition = "2021"
+description = "seed native canvas: the same draw .wasm, interpreted by wasmi, painted by tiny-skia, exposed to iOS/Android via UniFFI"
+
+[lib]
+crate-type = ["lib", "staticlib", "cdylib"]
+name = "seed_native"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[[bin]]
+name = "seed-render"
+path = "tools/seed_render.rs"
+
+[dependencies]
+wasmi = "2.0"
+tiny-skia = "0.12"
+uniffi = "0.33"
+thiserror = "2"
+png = "0.18"
+
+[dev-dependencies]
+wasm-jit = { path = "..", default-features = false }
+wat = "1"
+
+[features]
+bindgen = ["uniffi/cli"]

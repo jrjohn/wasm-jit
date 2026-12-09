@@ -1,0 +1,42 @@
+version: 1
+claims:
+  - id: import-fence
+    readme: "Import fence"
+    wired:
+      - symbol: DRAW_GRANTS
+      - symbol: WasmiSeedRuntime
+        from: src/container.rs
+    tests:
+      - tests/fence_and_fuel.rs
+      - ungranted_function_import_is_refused
+      - memory_import_is_refused
+  - id: fuel
+    readme: "Fuel budget per frame"
+    wired:
+      - symbol: RuntimeLimits
+    tests:
+      - runaway_loop_is_stopped_by_fuel_and_runtime_survives
+  - id: browser-semantics
+    readme: "Browser-identical drawing semantics"
+    wired:
+      - symbol: TinySkiaDrawHost
+        from: src/container.rs
+      - symbol: from_hsl
+    tests:
+      - disc_paints_its_centre_and_not_far_away
+      - hsl_primaries
+      - homepage_seeds_render_within_budget
+  - id: uniffi
+    readme: "UniFFI bindings for Swift and Kotlin"
+    wired:
+      - symbol: native_runtime
+        from: src/handler/ffi.rs
+    tests:
+      - compiled_dsl_seed_runs_natively
+  - id: pluggable
+    readme: "Pluggable backends"
+    wired:
+      - symbol: DrawHost
+      - symbol: SeedRuntime
+    tests:
+      - granted_imports_load_and_draw
