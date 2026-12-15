@@ -20,6 +20,7 @@
 pub mod audit;
 pub mod codegen;
 pub mod parser;
+pub mod stdlib;
 
 #[cfg(feature = "js-api")]
 use wasm_bindgen::prelude::*;

@@ -518,11 +518,19 @@ fn emit_expr_f64(e: &Expr, ctx: &Ctx, f: &mut Function) -> Result<(), String> {
                 f.instruction(&Instruction::F64Mul);
                 f.instruction(&Instruction::F64Sub);
             }
-            BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
+            BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge | BinOp::EqEq | BinOp::Ne => {
                 emit_cmp_i32(l, *op, r, ctx, f)?;
                 f.instruction(&Instruction::F64ConvertI32U); // 1.0 / 0.0
             }
         },
+        Expr::If(c, a, b) => {
+            emit_cond_i32(c, ctx, f)?;
+            f.instruction(&Instruction::If(BlockType::Result(wasm_encoder::ValType::F64)));
+            emit_expr_f64(a, ctx, f)?;
+            f.instruction(&Instruction::Else);
+            emit_expr_f64(b, ctx, f)?;
+            f.instruction(&Instruction::End);
+        }
         Expr::Call(name, args) => {
             let hf = emit_call(name, args, ctx, f)?;
             if !hf.returns {
@@ -537,7 +545,7 @@ fn emit_expr_f64(e: &Expr, ctx: &Ctx, f: &mut Function) -> Result<(), String> {
 
 /// Emit `e` leaving an i32 truth value on the stack (for `while` conditions).
 fn emit_cond_i32(e: &Expr, ctx: &Ctx, f: &mut Function) -> Result<(), String> {
-    if let Expr::Binary(l, op @ (BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge), r) = e {
+    if let Expr::Binary(l, op @ (BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge | BinOp::EqEq | BinOp::Ne), r) = e {
         emit_cmp_i32(l, *op, r, ctx, f)
     } else {
         // arbitrary f64 expression: truthy = != 0.0
@@ -556,6 +564,8 @@ fn emit_cmp_i32(l: &Expr, op: BinOp, r: &Expr, ctx: &Ctx, f: &mut Function) -> R
         BinOp::Gt => &Instruction::F64Gt,
         BinOp::Le => &Instruction::F64Le,
         BinOp::Ge => &Instruction::F64Ge,
+        BinOp::EqEq => &Instruction::F64Eq,
+        BinOp::Ne => &Instruction::F64Ne,
         _ => unreachable!(),
     });
     Ok(())
@@ -568,6 +578,22 @@ mod tests {
     const KERNEL: &str = "let sum = 0.0;\nlet i = 0.0;\nwhile i < n {\n sum = sum + i * i - sum / (i + 1.0);\n i = i + 1.0;\n}\nsum";
 
     const CANVAS_KERNEL: &str = "let a = t * 0.5 + i * 0.618;\nlet c = cos(a / 200.0);\nlet s = sin(a / 200.0);\nlet x = 30.0;\nlet y = 0.0;\nlet k = 0.0;\nwhile k < 200.0 {\n let nx = x * c - y * s;\n y = x * s + y * c;\n x = nx;\n k = k + 1.0;\n}\nout(hx + x, hy + y);\na * 0.159";
+
+    #[test]
+    fn if_value_and_equality_validate() {
+        let src = "let p = if n > 100.0 { n * 0.9 } else if n == 0.0 { 0.0 } else { n };\n(p != n) + p";
+        let bytes = super::compile(&parse(src).unwrap()).unwrap();
+        wasmparser::validate(&bytes).expect("if-expression module must validate");
+    }
+
+    #[test]
+    fn date_cell_stays_inside_the_six_import_ui_fence() {
+        // now()/today() read ld(4094.0): an import the UI ABI already grants — no new capability.
+        let src = "let left = minutes_until(now(), time(18.0, 0.0));\nlet d = date(2026.0, 12.0, 25.0) - today();\nif weekday(today()) == 0.0 { 0.0 } else { left + d }";
+        let prog = parse(src).unwrap();
+        let bytes = super::compile_with_opts(&prog, &crate::UI_PARAMS, &crate::UI_IMPORTS, super::CompileOpts { fuel: Some(200_000), memory_pages: None }).unwrap();
+        wasmparser::validate(&bytes).expect("date cell must validate");
+    }
 
     #[test]
     fn emits_valid_wasm_module() {

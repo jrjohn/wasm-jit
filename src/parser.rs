@@ -11,13 +11,17 @@
 //!            | "require" expr ";"               (contract: must hold here, else trap)
 //!   top level only:
 //!            | "ensure" expr ";"                (contract on the return value, named `result`)
-//!   expr    := add (("<"|">"|"<="|">=") add)?
+//!   expr    := add (("<"|">"|"<="|">="|"=="|"!=") add)?
 //!   add     := mul (("+"|"-") mul)*
 //!   mul     := unary (("*"|"/") unary)*
 //!   unary   := "-" unary | primary
 //!   primary := number | ident | ident "(" args ")" | "(" expr ")"
+//!            | "if" expr "{" expr "}" "else" ("if" … | "{" expr "}")   (a value: `else` required)
 //!
 //! All values are f64. Comparisons yield 1.0/0.0 in value position.
+//! Date/time helpers (`now`, `today`, `date`, `year`, `month`, `day`,
+//! `weekday`, `time`, `hour`, `minute`, `minutes_until`) are expanded into
+//! arithmetic after parsing — see `stdlib.rs`; they need no new capability.
 //!
 //! Errors are written for the model that wrote the code, not only for a
 //! human: every parse error carries `line:col`, the offending source line, a
@@ -46,6 +50,10 @@ pub enum Tok {
     Le,
     Ge,
     Eq,
+    /// `==`
+    EqEq,
+    /// `!=`
+    NotEq,
     Semi,
     Comma,
     LParen,
@@ -66,6 +74,10 @@ pub enum BinOp {
     Gt,
     Le,
     Ge,
+    /// `==` — exact f64 equality (1.0 / 0.0 in value position)
+    EqEq,
+    /// `!=`
+    Ne,
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +87,8 @@ pub enum Expr {
     Binary(Box<Expr>, BinOp, Box<Expr>),
     /// Host-function call, e.g. `sin(x)`. Resolved against the import table at codegen.
     Call(String, Vec<Expr>),
+    /// `if cond { a } else { b }` used as a value: both arms are expressions, `else` is required.
+    If(Box<Expr>, Box<Expr>, Box<Expr>),
 }
 
 #[derive(Debug, Clone)]
@@ -212,8 +226,17 @@ fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
                 }
             }
             '=' => {
-                toks.push(Tok::Eq);
-                i += 1;
+                if i + 1 < b.len() && b[i + 1] == b'=' {
+                    toks.push(Tok::EqEq);
+                    i += 2;
+                } else {
+                    toks.push(Tok::Eq);
+                    i += 1;
+                }
+            }
+            '!' if i + 1 < b.len() && b[i + 1] == b'=' => {
+                toks.push(Tok::NotEq);
+                i += 2;
             }
             ';' => {
                 toks.push(Tok::Semi);
@@ -269,10 +292,10 @@ fn lex(src: &str) -> Result<(Vec<Tok>, Vec<usize>), String> {
             _ => {
                 let ch = src[i..].chars().next().unwrap_or(c);
                 let hint = match ch {
-                    '!' | '&' | '|' => "there are no boolean operators: nest `if`s, or multiply truth values (a < b) * (c < d)",
+                    '!' | '&' | '|' => "there are no boolean operators: nest `if`s, or multiply truth values (a < b) * (c < d); `!=` is allowed",
                     '[' | ']' => "there are no arrays: use load(i) / store(i, v) when the memory capability is granted",
-                    '"' | '\'' => "there are no strings: every value is an f64 number",
-                    _ => "allowed: numbers, names, + - * / %, < > <= >=, = ; , ( ) { }",
+                    '"' | '\'' => "a cell computes numbers only: show text with the part's label/format (e.g. format \"date\" or \"hhmm\"), dates are day numbers — see date(y, m, d)",
+                    _ => "allowed: numbers, names, + - * / %, < > <= >= == !=, = ; , ( ) { }",
                 };
                 return Err(diag(src, i, &format!("unexpected character '{ch}'"), hint));
             }
@@ -347,7 +370,36 @@ impl Parser<'_> {
         let mut ensures = Vec::new();
         loop {
             match self.peek() {
-                Tok::Let | Tok::While | Tok::If | Tok::Require => stmts.push(self.parse_stmt()?),
+                Tok::If => {
+                    // `if` opens a statement — or, as the last line, the return value.
+                    let save = self.pos;
+                    let saved_contracts = self.contracts.len();
+                    match self.parse_stmt() {
+                        Ok(st) if !matches!(self.peek(), Tok::Eof) => stmts.push(st),
+                        stmt_try => {
+                            self.pos = save;
+                            self.contracts.truncate(saved_contracts);
+                            match self.parse_expr() {
+                                Ok(e) if matches!(self.peek(), Tok::Eof) => {
+                                    return Ok(Program { stmts, ret: e, ensures, contracts: std::mem::take(&mut self.contracts) });
+                                }
+                                _ => {
+                                    // report the statement-form error (the more common intent)
+                                    self.pos = save;
+                                    self.contracts.truncate(saved_contracts);
+                                    return Err(match stmt_try {
+                                        Err(e) => e,
+                                        Ok(_) => self.err(
+                                            "expected a final expression (the return value)",
+                                            "end the program with a bare expression and no ';', e.g. `x`",
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                Tok::Let | Tok::While | Tok::Require => stmts.push(self.parse_stmt()?),
                 Tok::Ensure => ensures.push(self.parse_contract("ensure")?),
                 Tok::Ident(_) if matches!(self.peek2(), Tok::Eq) => {
                     stmts.push(self.parse_stmt()?)
@@ -488,6 +540,8 @@ impl Parser<'_> {
             Tok::Gt => BinOp::Gt,
             Tok::Le => BinOp::Le,
             Tok::Ge => BinOp::Ge,
+            Tok::EqEq => BinOp::EqEq,
+            Tok::NotEq => BinOp::Ne,
             _ => return Ok(lhs),
         };
         self.advance();
@@ -537,6 +591,40 @@ impl Parser<'_> {
         self.parse_primary()
     }
 
+    /// `if cond { a } else { b }` in value position (the `if` token already consumed).
+    /// `else if` chains nest; a missing `else` is an error that says how to fix it.
+    fn parse_if_expr(&mut self) -> Result<Expr, String> {
+        let cond = self.parse_expr()?;
+        let arm = |p: &mut Self| -> Result<Expr, String> {
+            p.expect(&Tok::LBrace, "'{'")?;
+            let stray = matches!(p.peek(), Tok::Let | Tok::While | Tok::Require);
+            let e = if stray { None } else { Some(p.parse_expr()?) };
+            if e.is_none() || !matches!(p.peek(), Tok::RBrace) {
+                return Err(p.err(
+                    "an `if` used as a value holds exactly one expression per arm",
+                    "write `if cond { a } else { b }` — no `let` or `;` inside; compute parts with `let` before the `if`",
+                ));
+            }
+            p.advance();
+            Ok(e.unwrap_or(Expr::Num(0.0)))
+        };
+        let then_e = arm(self)?;
+        if !matches!(self.peek(), Tok::Else) {
+            return Err(self.err(
+                "this `if` is used as a value, so it needs an `else`",
+                "add the value for the other case: `if a > 100.0 { a * 0.9 } else { a }`",
+            ));
+        }
+        self.advance();
+        let else_e = if matches!(self.peek(), Tok::If) {
+            self.advance();
+            self.parse_if_expr()?
+        } else {
+            arm(self)?
+        };
+        Ok(Expr::If(Box::new(cond), Box::new(then_e), Box::new(else_e)))
+    }
+
     fn parse_primary(&mut self) -> Result<Expr, String> {
         let here = self.pos;
         match self.advance() {
@@ -565,6 +653,7 @@ impl Parser<'_> {
                 self.expect(&Tok::RParen, "')'")?;
                 Ok(e)
             }
+            Tok::If => self.parse_if_expr(),
             t => {
                 self.pos = here;
                 Err(self.err(
@@ -578,7 +667,10 @@ impl Parser<'_> {
 
 pub fn parse(src: &str) -> Result<Program, String> {
     let (toks, spans) = lex(src)?;
-    Parser { src, toks, spans, pos: 0, contracts: Vec::new() }.parse_program()
+    let mut prog = Parser { src, toks, spans, pos: 0, contracts: Vec::new() }.parse_program()?;
+    // date/time helpers (now, today, date, year, …) → plain arithmetic: no new capability
+    crate::stdlib::expand(&mut prog)?;
+    Ok(prog)
 }
 
 const NO_CONTRACTS_IN_SHADER: &str = "require/ensure cannot run in the shader lane: a pixel cannot trap — remove the contracts for this lane (they are checked in the WASM and JS lanes)";
@@ -600,7 +692,7 @@ pub fn to_glsl(prog: &Program) -> Result<String, String> {
             }
             Expr::Var(s) => { out.push_str("v_"); out.push_str(s); }
             Expr::Binary(l, op, r) => {
-                let cmp = matches!(op, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge);
+                let cmp = matches!(op, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge | BinOp::EqEq | BinOp::Ne);
                 if cmp { out.push_str("float"); }
                 out.push('(');
                 if matches!(op, BinOp::Rem) {
@@ -615,6 +707,7 @@ pub fn to_glsl(prog: &Program) -> Result<String, String> {
                         BinOp::Add => "+", BinOp::Sub => "-", BinOp::Mul => "*",
                         BinOp::Div => "/", BinOp::Rem => unreachable!(),
                         BinOp::Lt => "<", BinOp::Gt => ">", BinOp::Le => "<=", BinOp::Ge => ">=",
+                        BinOp::EqEq => "==", BinOp::Ne => "!=",
                     });
                     expr(r, out)?;
                 }
@@ -636,6 +729,15 @@ pub fn to_glsl(prog: &Program) -> Result<String, String> {
                     "down" => out.push_str("uDown"),
                     other => return Err(format!("'{other}' does not exist in the shader fence")),
                 }
+            }
+            Expr::If(c, a, b) => {
+                out.push_str("((");
+                expr(c, out)?;
+                out.push_str(")!=0.0?(");
+                expr(a, out)?;
+                out.push_str("):(");
+                expr(b, out)?;
+                out.push_str("))");
             }
         }
         Ok(())
@@ -746,6 +848,8 @@ pub fn to_js(prog: &Program) -> String {
                     BinOp::Gt => ">",
                     BinOp::Le => "<=",
                     BinOp::Ge => ">=",
+                    BinOp::EqEq => "===",
+                    BinOp::Ne => "!==",
                 });
                 expr_js(r, out);
                 out.push(')');
@@ -767,6 +871,15 @@ pub fn to_js(prog: &Program) -> String {
                     expr_js(a, out);
                 }
                 out.push(')');
+            }
+            Expr::If(c, a, b) => {
+                out.push_str("((");
+                expr_js(c, out);
+                out.push_str(")?(");
+                expr_js(a, out);
+                out.push_str("):(");
+                expr_js(b, out);
+                out.push_str("))");
             }
         }
     }
@@ -855,7 +968,11 @@ mod tests {
         match e {
             Expr::Num(v) => *v,
             Expr::Var(_) => panic!("no vars in const test"),
+            Expr::Call(name, args) if name == "floor" => eval_const(&args[0]).floor(),
             Expr::Call(_, _) => panic!("no calls in const test"),
+            Expr::If(c, a, b) => {
+                if eval_const(c) == 0.0 { eval_const(b) } else { eval_const(a) }
+            }
             Expr::Binary(l, op, r) => {
                 let (a, b) = (eval_const(l), eval_const(r));
                 match op {
@@ -868,9 +985,49 @@ mod tests {
                     BinOp::Gt => (a > b) as i32 as f64,
                     BinOp::Le => (a <= b) as i32 as f64,
                     BinOp::Ge => (a >= b) as i32 as f64,
+                    BinOp::EqEq => (a == b) as i32 as f64,
+                    BinOp::Ne => (a != b) as i32 as f64,
                 }
             }
         }
+    }
+
+    #[test]
+    fn if_as_a_value_with_else_if_chain() {
+        let p = parse("if 150.0 > 100.0 { 1.0 } else if 150.0 > 50.0 { 2.0 } else { 3.0 }").unwrap();
+        assert_eq!(eval_const(&p.ret), 1.0);
+        let p = parse("let x = if 2.0 == 3.0 { 10.0 } else { 20.0 };\nx").unwrap();
+        assert!(matches!(&p.stmts[0], Stmt::Let(_, Expr::If(..))));
+        let p = parse("if 4.0 != 4.0 { 1.0 } else { 0.0 }").unwrap();
+        assert_eq!(eval_const(&p.ret), 0.0);
+    }
+
+    #[test]
+    fn if_value_without_else_tells_how_to_fix() {
+        let e = parse("let p = if 1.0 > 0.0 { 2.0 };\np").unwrap_err();
+        assert!(e.contains("needs an `else`") && e.contains("hint: add the value for the other case"), "{e}");
+        let e = parse("let p = if 1.0 > 0.0 { let q = 1.0; q } else { 0.0 };\np").unwrap_err();
+        assert!(e.contains("exactly one expression per arm"), "{e}");
+    }
+
+    #[test]
+    fn if_statement_still_works_before_the_return_value() {
+        let p = parse("let a = 1.0;\nif a > 0.0 { a = 2.0; } else { a = 3.0; }\na").unwrap();
+        assert!(matches!(&p.stmts[1], Stmt::If(..)));
+    }
+
+    #[test]
+    fn strings_are_refused_with_a_pointer_to_dates_and_formats() {
+        let e = parse("let s = \"hi\";\n0.0").unwrap_err();
+        assert!(e.contains("numbers only") && e.contains("date(y, m, d)"), "{e}");
+    }
+
+    #[test]
+    fn date_helpers_expand_to_plain_math() {
+        let p = parse("date(2026.0, 12.0, 25.0) - date(2026.0, 12.0, 1.0)").unwrap();
+        assert_eq!(eval_const(&p.ret), 24.0);
+        let e = parse("date(2026.0, 12.0)").unwrap_err();
+        assert!(e.contains("takes 3 argument"), "{e}");
     }
 
     #[test]
