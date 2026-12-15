@@ -1,4 +1,4 @@
-# 種子語言補缺口：else 值、等號比較、日期（文字先不進計算格）
+# 種子語言補缺口：else 值、等號比較、日期（文字不做）
 
 > 2026-12-15。對應 John 選的 A：else → 文字 → 日期，和 seed 前 10 項同時進行。
 
@@ -31,15 +31,16 @@ hint: add the value for the other case: `if a > 100.0 { a * 0.9 } else { a }`
 hint: date — date(y, m, d) → day number
 ```
 
-## 2. 文字：這一版**不**放進計算格（刻意的）
+## 2. 文字：不做（John 2026-12-15 決定）
 
-指令要求的字串操作（相接、長度、取一段、取代、大小寫、數字轉文字）這一版沒做，原因：
+**計算格只算數字，不處理文字。** 要顯示成文字，一律交給零件的 `format`。
 
-1. seed 的計算格輸出只有**數字**（`run(x) -> f64`，寫進 32 個 slot / 4096 格）。要讓計算格回傳文字，需要新的記憶體模型（線性記憶體 + UTF-8 緩衝），會動到瀏覽器端與伺服器端的「圍欄」（fence），這是安全邊界，應該單獨審。
-2. 實際 App 要的文字，大多是「**把數字顯示成好讀的樣子**」：`2026-12-25`、`星期五`、`還有 00:35`、`NT$ 135`。這交給零件的 `format` 做更安全，也跟小程序「邏輯在 JS、顯示在模板」一樣。
-3. 真的需要「改字」的場景（翻譯、摘要）已經有 `ai` 零件。
+原因：
+1. **安全邊界不動**：計算格輸出只有數字（`run(x) -> f64`，寫進 32 個 slot / 4096 格）。要回傳文字，得加新的記憶體模型（線性記憶體 + UTF-8 緩衝），會改到瀏覽器端與伺服器端共用的「圍欄」（fence）。不值得為了顯示而冒這個險。
+2. **App 要的文字其實是「把數字顯示好看」**：`2026-12-25`、`星期五`、`還有 00:35`、`NT$ 135`。這是顯示層的事，跟小程序「邏輯在 JS、顯示在模板」同一個分工。
+3. **真的要改字（翻譯、摘要）已經有 `ai` 零件。**
 
-**建議的下一步（要 John 決定才做）**：在 seed 零件加 `format`：
+seed 零件要補的 `format`（seed 那邊的工作，不在這個 PR）：
 
 | format | 輸入 | 顯示 |
 |---|---|---|
@@ -50,7 +51,7 @@ hint: date — date(y, m, d) → day number
 | `clock` | 毫秒 | `17:25` |
 | `money` | 數字 | `NT$ 1,350` |
 
-如果之後真的要在計算格裡處理文字，設計方向：字串存在 host 端、計算格只拿「編號」（handle），所有字串函式都是純函式、不能碰網路，跟 `ld/sd` 同一種封閉模式。
+AI 在計算格裡寫字串時，編譯器會擋下，並指路到 `format` 與日期函式（見 `strings_are_refused_with_a_pointer_to_dates_and_formats` 測試）。
 
 ## 3. 給 AI 的提示詞（短版規格 + 3 個例子）
 
@@ -100,9 +101,9 @@ seed 目前釘在 wasm-jit `b7f4cdd`（`web/pkg/SOURCE.txt`）。步驟：
    **繪圖格會先 `coll.fill(0, DRAW_BASE)`，寫入時間要在清空之後**，不然 `now()` 會變 0。
    `4094` 這格目前沒有任何零件使用（繪圖區最多到 4091、亂數是 4095），之後也要保留不給清單用。
 5. **提示詞**：加上第 3 節那段，版本號往上加。
-6. **零件 `format`**（第 2 節，等 John 決定）。
+6. **零件 `format`**（第 2 節的表）：顯示日期、星期、時:分、金額。
 
-**舊 App 不受影響**：沒用到新語法的計算格，編出來的 WASM 一位元都不變（只多認得 `==`、`!=`、`if` 值和日期名稱）。唯一的變化：以前叫 `now`、`today`、`date`… 的**使用者自己的函式呼叫**現在會被當成日期函式——但計算格本來就不能定義函式，這些名字以前一律是「沒有這個能力」的編譯錯誤，所以不會有舊 App 壞掉。
+**舊 App 不受影響（已實測，見第 5 節）**：沒用到新語法的計算格，編出來的 WASM 一位元都不變。唯一的變化：以前叫 `now`、`today`、`date`… 的**使用者自己的函式呼叫**現在會被當成日期函式——但計算格本來就不能定義函式，這些名字以前一律是「沒有這個能力」的編譯錯誤，所以不會有舊 App 壞掉。
 
 ## 5. 驗證
 
@@ -110,3 +111,24 @@ seed 目前釘在 wasm-jit `b7f4cdd`（`web/pkg/SOURCE.txt`）。步驟：
 - `cargo clippy -p wasm-jit --all-targets -- -D warnings`：0 警告。（workspace 裡 `shengchen` 本來就有 4 個 clippy 錯，不是這次造成的，CI 只跑 test。）
 - `wasm-pack build --target web --release`：成功。
 - 實際執行：`cargo run --example dsl_dates -- /tmp/dsl && node tools/dsl_dates.mjs /tmp/dsl`，用假時鐘（2026-12-15 17:25）跑 4 個計算格 8 個案例全對：下班倒數 35 分、過 18:00 變 1415 分、滿百打九折、`require` 擋負數、離聖誕節 10 天、星期二不是週末、星期六是週末。
+
+### 舊計算格位元組比對（實測）
+
+用 `origin/main` 和這個分支各編一次，逐個比 WASM 位元組（FNV-64 指紋 + 長度）：
+
+| 來源 | 計算格 | 真的編出 WASM | 位元組相同 | 不同 |
+|---|---|---|---|---|
+| 正式站 seed 13 個 App + seed repo + wasm-jit repo | 144 | 109（ui 102、field 7） | **144** | **0** |
+| 只有 wasm-jit repo（`tests/fixtures/cells.jsonl`，進 repo 可重跑） | 27 | — | **27** | **0** |
+
+另外 35 個兩邊都編不出來，因為它們**不是程式碼**：34 個是欄位或動作名稱（`"tap"`、`"score"`…，被收集工具一起撿到），1 個是伺服器還沒展開的範本 `set($slot, x)`。兩邊結果一樣，也算進「相同」。
+
+重跑方法：
+```bash
+# 只用 repo 內的計算格
+bash tools/compare_cells.sh origin/main tests/fixtures/cells.jsonl
+# 加上正式站 App(先把 App JSON 抓到一個資料夾)
+node tools/collect_cells.mjs <app-json-資料夾> apps examples worlds widgets-grown skins skins-grown inhabitants gen-server > /tmp/cells.jsonl
+bash tools/compare_cells.sh origin/main /tmp/cells.jsonl
+```
+`compare_cells.sh` 在暫存 worktree 編 base 版，比完自動刪掉；有任何一個不同就回傳非 0。
