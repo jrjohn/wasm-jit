@@ -1,0 +1,38 @@
+<!doctype html>
+<!-- Reference lane for the pixel-parity check: the SAME host as the arcana.boo
+     hero (module_script.html mkTarget/frame), dpr fixed at 1, w-jitter and t
+     fixed so both lanes are deterministic. Query: ?w=&h=&t=&j=&n= (n = bench frames).
+     The .wasm arrives base64 in #wasm (injected by run_browser.mjs). -->
+<html><body style="margin:0">
+<canvas id="cv"></canvas><pre id="out"></pre>
+<script>
+const q = new URLSearchParams(location.search);
+const W = +q.get('w'), H = +q.get('h'), T = +q.get('t'), J = +q.get('j'), N = +(q.get('n')||0);
+const cv = document.getElementById('cv'); cv.width = W; cv.height = H;
+const ctx = cv.getContext('2d');
+let drawA = a=>`hsla(200,62%,62%,${a})`;
+const env = { sin:Math.sin, cos:Math.cos,
+  hue:v=>{const Hh=(((v%1)+1)%1)*360;const c=`hsl(${Hh},62%,62%)`;ctx.strokeStyle=c;ctx.fillStyle=c;drawA=a=>`hsla(${Hh},62%,62%,${a})`;},
+  rgb:(r,g,b)=>{const R=Math.max(0,Math.min(255,r*255))|0,G=Math.max(0,Math.min(255,g*255))|0,B=Math.max(0,Math.min(255,b*255))|0;const c=`rgb(${R},${G},${B})`;ctx.strokeStyle=c;ctx.fillStyle=c;drawA=a=>`rgba(${R},${G},${B},${a})`;},
+  hsl:(hh,ss,ll)=>{const Hh=(((hh%1)+1)%1)*360,S=Math.max(0,Math.min(1,ss))*100,L=Math.max(0,Math.min(1,ll))*100;const c=`hsl(${Hh},${S}%,${L}%)`;ctx.strokeStyle=c;ctx.fillStyle=c;drawA=a=>`hsla(${Hh},${S}%,${L}%,${a})`;},
+  disc:(x,y,r)=>{ctx.beginPath();ctx.arc(x,y,Math.max(r,0),0,6.2832);ctx.fill();},
+  ring:(x,y,r)=>{ctx.beginPath();ctx.arc(x,y,Math.max(r,0),0,6.2832);ctx.stroke();},
+  arc:(x,y,r,a0,a1)=>{ctx.beginPath();ctx.arc(x,y,Math.max(r,0),a0,a1);ctx.stroke();},
+  line:(x1,y1,x2,y2)=>{ctx.beginPath();ctx.moveTo(x1,y1);ctx.lineTo(x2,y2);ctx.stroke();},
+  glow:(x,y,r)=>{r=Math.max(r,0); if(!r)return; const g=ctx.createRadialGradient(x,y,0,x,y,r);
+    g.addColorStop(0,drawA(0.55)); g.addColorStop(1,drawA(0)); const k=ctx.fillStyle;
+    ctx.fillStyle=g; ctx.beginPath(); ctx.arc(x,y,r,0,6.2832); ctx.fill(); ctx.fillStyle=k; },
+  mx:()=>-1, my:()=>-1, down:()=>0, get:()=>0, set:()=>{} };
+window.runSeed = (b64) => {
+  const b = atob(b64), a = new Uint8Array(b.length); for (let i=0;i<b.length;i++) a[i]=b.charCodeAt(i);
+  const run = new WebAssembly.Instance(new WebAssembly.Module(a), {env}).exports.run;
+  const frame = t => { ctx.clearRect(0,0,W,H); ctx.lineWidth=0.95; ctx.lineCap='round'; run(t, W + J, H); };
+  const times = [];
+  for (let i=0;i<N;i++){ const s=performance.now(); frame(T + i/60); ctx.getImageData(0,0,1,1); times.push(performance.now()-s); }
+  frame(T);
+  if (q.get('img') === '0') return { rgba: '', times };
+  const d = ctx.getImageData(0,0,W,H).data;   // straight-alpha RGBA, same layout as the native Frame
+  let s=''; for (let i=0;i<d.length;i+=8192) s += String.fromCharCode.apply(null, d.subarray(i, i+8192));
+  return { rgba: btoa(s), times };
+};
+</script></body></html>
